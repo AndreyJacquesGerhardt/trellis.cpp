@@ -1,3 +1,6 @@
+#ifdef _WIN32
+#include <winsock2.h>  // antes de windows.h: evita winsock.h duplicado (build MSVC)
+#endif
 // trellis-server — resident HTTP wrapper around the TRELLIS.2 image->3D pipeline.
 //
 //   GET  /health     -> "ok"
