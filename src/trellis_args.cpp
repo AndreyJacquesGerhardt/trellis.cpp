@@ -268,7 +268,9 @@ void print_usage(const char* argv0, bool server) {
         "      --retopo-workdir DIR   large intermediates (default .codex/retopo/runs)\n"
         "      --f32               f32 sparse-conv compute\n"
         "      --fa-fast           force F16 K/V + fast accumulation (default on HTP)\n"
-        "      --fa-f32            use BF16 K/V + F32 accumulation (HTP opt-out)\n"
+        "      --fa-mixed          F16 K/V + F32 accumulation (default on Vulkan: matrix-core FA\n"
+        "                          without BF16; also TRELLIS_FA_MIXED=1)\n"
+        "      --fa-f32            use BF16 K/V + F32 accumulation (HTP/Vulkan opt-out)\n"
         "      --no-fa             disable FlashAttention\n"
         "      --require-gpu       refuse CPU fallback\n"
         "      --threads N         CPU backend threads      (default all cores)\n"
@@ -415,6 +417,7 @@ bool parse_args(int argc, char** argv, TrellisParams& p) {
         else if (a == "--f32")                  { p.f32 = true; }
         else if (a == "--fa-fast")              { p.fa_fast = 1; }
         else if (a == "--fa-f32")               { p.fa_fast = 0; }
+        else if (a == "--fa-mixed")             { p.fa_fast = 2; }
         else if (a == "--no-fa")                { p.no_fa = true; }
         else if (a == "--require-gpu")          { p.require_gpu = true; }
         else if (a == "--threads")              { const char* v = need(a.c_str()); if (!v) return false; p.threads = atoi(v); }

@@ -112,6 +112,18 @@ static bool model_backend_is_htp(const Model& m) {
            std::tolower((unsigned char)backend[2]) == 'p';
 }
 
+static bool model_backend_is_vulkan(const Model& m) {
+    const char* name = m.backend ? ggml_backend_name(m.backend) : nullptr;
+    const std::string backend = name ? name : "";
+    return backend.size() >= 6 &&
+           std::tolower((unsigned char)backend[0]) == 'v' &&
+           std::tolower((unsigned char)backend[1]) == 'u' &&
+           std::tolower((unsigned char)backend[2]) == 'l' &&
+           std::tolower((unsigned char)backend[3]) == 'k' &&
+           std::tolower((unsigned char)backend[4]) == 'a' &&
+           std::tolower((unsigned char)backend[5]) == 'n';
+}
+
 static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
                int d_model, T* mask = nullptr) {
     const float scale = 1.0f / std::sqrt((float)q->ne[0]);
@@ -159,16 +171,25 @@ static T* sdpa(ggml_context* c, const Model& m, T* q, T* k, T* v,
         // identical sparse voxels and 1.5% decoded-voxel drift. Other backends retain
         // BF16 K/V + F32 accumulation unless explicitly forced. Test binaries that do
         // not enter trellis_run keep the historical TRELLIS_FA_FAST environment switch.
-        const bool fa_fast = g_fa_fast >= 0 ? g_fa_fast != 0
-                           : std::getenv("TRELLIS_FA_F32") ? false
-                           : std::getenv("TRELLIS_FA_FAST") ? true
-                           : model_backend_is_htp(m);
+        // Mixed mode (2): F16 K/V with F32 accumulation. On Vulkan devices without BF16 (e.g.
+        // RDNA3 RX 7600) BF16 K/V forces ggml-vulkan's SCALAR FA path; F16 K/V lets it take the
+        // coopmat (matrix-core) path, while PREC_F32 keeps the f32acc shader -- so the VKQ sum
+        // does not stagnate the way fast mode's F16 accumulation does. V is already scaled by
+        // V_SCALE into F16 range; K comes out of the per-head RMS norm, well inside it.
+        const int fa_mode = g_fa_fast >= 0 ? g_fa_fast
+                          : std::getenv("TRELLIS_FA_F32") ? 0
+                          : std::getenv("TRELLIS_FA_FAST") ? 1
+                          : std::getenv("TRELLIS_FA_MIXED") ? 2
+                          : model_backend_is_htp(m) ? 1
+                          : model_backend_is_vulkan(m) ? 2 : 0;
+        const bool fa_fast = fa_mode == 1;
+        const bool kv_f16 = fa_mode != 0;
         const int64_t KQ_STRIDE = 256;
-        auto prep_kv = [&](T* x) {                              // -> [hd, Lk_pad, nh] BF16
+        auto prep_kv = [&](T* x) {                              // -> [hd, Lk_pad, nh] BF16/F16
             T* p = ggml_cont(c, ggml_permute(c, x, 0, 2, 1, 3));   // [hd, Lk, nh] F32
             const int64_t pad = (KQ_STRIDE - (p->ne[1] % KQ_STRIDE)) % KQ_STRIDE;
             if (pad) p = ggml_pad(c, p, 0, (int)pad, 0, 0);        // zero-pad key dim
-            return ggml_cast(c, p, fa_fast ? GGML_TYPE_F16 : GGML_TYPE_BF16);
+            return ggml_cast(c, p, kv_f16 ? GGML_TYPE_F16 : GGML_TYPE_BF16);
         };
         T* qf = ggml_cont(c, ggml_permute(c, q, 0, 2, 1, 3));  // [hd, Lq, nh]
         if (qf->type != GGML_TYPE_F32) qf = ggml_cast(c, qf, GGML_TYPE_F32);

@@ -1004,18 +1004,29 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     }
     const bool fa_f32_env = std::getenv("TRELLIS_FA_F32") != nullptr;
     const bool fa_fast_env = std::getenv("TRELLIS_FA_FAST") != nullptr;
-    const bool fa_auto_htp = cfg.fa_fast < 0 && !fa_f32_env && !fa_fast_env &&
+    const bool fa_mixed_env = std::getenv("TRELLIS_FA_MIXED") != nullptr;
+    const bool fa_auto_htp = cfg.fa_fast < 0 && !fa_f32_env && !fa_fast_env && !fa_mixed_env &&
                              backend_is_htp(requested_backend);
+    auto backend_is_vulkan = [](const std::string& b) {
+        std::string l = b;
+        for (char& ch : l) ch = (char)std::tolower((unsigned char)ch);
+        return l.rfind("vulkan", 0) == 0;
+    };
+    const bool fa_auto_vk = cfg.fa_fast < 0 && !fa_f32_env && !fa_fast_env && !fa_mixed_env &&
+                            backend_is_vulkan(requested_backend);
     if (cfg.fa_fast >= 0) {
         trellis::g_fa_fast = cfg.fa_fast;
     } else if (fa_f32_env) {
         trellis::g_fa_fast = 0;
     } else if (fa_fast_env) {
         trellis::g_fa_fast = 1;
+    } else if (fa_mixed_env) {
+        trellis::g_fa_fast = 2;
     } else {
         // An empty requested backend is genuinely auto-selected later by Model::load;
         // leave the policy unresolved so sdpa can inspect that model's actual backend.
-        trellis::g_fa_fast = requested_backend.empty() ? -1 : (fa_auto_htp ? 1 : 0);
+        trellis::g_fa_fast = requested_backend.empty() ? -1
+                           : fa_auto_htp ? 1 : fa_auto_vk ? 2 : 0;
     }
     trellis::g_require_gpu = cfg.require_gpu;
     trellis::g_cpu_threads = cfg.threads;
@@ -1025,11 +1036,14 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     trellis::set_vulkan_fallback_mode(cfg.vulkan_fallback);
     if (!cfg.no_fa) {
         if (trellis::g_fa_fast < 0) {
-            fprintf(stderr, "[trellis] FlashAttention precision: auto (F16 fast on HTP; BF16/F32 otherwise)\n");
+            fprintf(stderr, "[trellis] FlashAttention precision: auto (F16 fast on HTP; F16 K/V + F32 "
+                            "accumulation on Vulkan; BF16/F32 otherwise)\n");
         } else {
             fprintf(stderr, "[trellis] FlashAttention precision: %s%s\n",
-                    trellis::g_fa_fast ? "F16 fast" : "BF16 K/V + F32 accumulation",
-                    fa_auto_htp ? " (HTP default)" : "");
+                    trellis::g_fa_fast == 1 ? "F16 fast"
+                    : trellis::g_fa_fast == 2 ? "F16 K/V + F32 accumulation (mixed)"
+                    : "BF16 K/V + F32 accumulation",
+                    fa_auto_htp ? " (HTP default)" : fa_auto_vk ? " (Vulkan default)" : "");
         }
     }
     const std::string& outglb = cfg.output;
