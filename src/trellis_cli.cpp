@@ -33,6 +33,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstdint>
+#include <cstring>
 #include <random>
 #include <vector>
 #include <string>
@@ -836,6 +837,32 @@ static int flow_model_resolution(const std::string& path) {
     return res;
 }
 
+// proj_in_channels of a Pixal3D flow (ne[0] of blocks.0.cross_attn.proj_linear.weight), read from
+// the GGUF tensor metadata only -- no weight upload. Lets the projection conditioning (and its NAF
+// peak) run BEFORE the flow is loaded, so the two never share VRAM. Returns -1 if the file cannot
+// be read; 0 if the tensor is absent (TRELLIS.2 weights). The caller re-checks it against the
+// loaded model, so a mismatch is caught rather than silently trusted.
+static int gguf_proj_ch(const std::string& path) {
+    ggml_context* meta = nullptr;
+    gguf_init_params gp{}; gp.no_alloc = true; gp.ctx = &meta;
+    gguf_context* g = gguf_init_from_file(path.c_str(), gp);
+    if (!g) { if (meta) ggml_free(meta); return -1; }
+    int ch = 0;
+    if (meta) {
+        if (ggml_tensor* w = ggml_get_tensor(meta, "blocks.0.cross_attn.proj_linear.weight"))
+            ch = (int)w->ne[0];
+    }
+    gguf_free(g);
+    if (meta) ggml_free(meta);
+    return ch;
+}
+
+// A boolean env switch: set, non-empty and not "0".
+static bool env_flag(const char* name) {
+    const char* v = std::getenv(name);
+    return v && *v && std::strcmp(v, "0") != 0;
+}
+
 // The conditioning of one stage: one positive per view (view 0 = the primary image) and the
 // shared all-zero negative.
 struct CondSet {
@@ -865,8 +892,11 @@ struct CondSet {
 // comes out speckled.
 static std::vector<std::array<int,3>> quantize_with_backoff(const std::vector<std::array<int,3>>& fine,
                                                             int src_res, int hr_target, int max_tok,
-                                                            bool pix, int& hr_res_out) {
-    const int floor_res = hr_target >= 1024 ? 1024 : 512;
+                                                            bool pix, int& hr_res_out,
+                                                            bool explicit_budget = false) {
+    // An explicit --max-tokens is a memory budget the user needs met (e.g. 8 GB VRAM): let the
+    // backoff continue past the reference's 1024 floor, down to 512 (grid 32).
+    const int floor_res = (hr_target >= 1024 && !explicit_budget) ? 1024 : 512;
     int hr_res = hr_target;
     for (;;) {
         const int gi = hr_res / 16;          // integral grid (ref's hr_resolution//16)
@@ -1305,8 +1335,17 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         const bool want_naf = (proj_ch == 2048) && cfg.naf;
         trellis::ProjCond pc;
         if (want_naf) {
-            trellis::Model nm = trellis::Model::load(M + FP + "naf.gguf", gpu);
-            pc = trellis::pixal3d_proj_cond(dn, S, grid_res, proj_ch, cam, cds, &nm, &gd, naf_out);
+            // TRELLIS_NAF_CPU=1: run the NAF upsampler on the CPU backend. Its encoder im2col
+            // alone peaks at ~2.4 GB, which does not fit next to everything else on an 8 GB card.
+            const bool naf_cpu = env_flag("TRELLIS_NAF_CPU");
+            const std::string saved_backend = trellis::g_backend;
+            if (naf_cpu) { trellis::g_backend = "CPU"; printf("      NAF on CPU (TRELLIS_NAF_CPU)\n"); }
+            trellis::Model nm;
+            try { nm = trellis::Model::load(M + FP + "naf.gguf", naf_cpu ? -1 : gpu); }
+            catch (...) { trellis::g_backend = saved_backend; throw; }
+            trellis::g_backend = saved_backend;
+            try { pc = trellis::pixal3d_proj_cond(dn, S, grid_res, proj_ch, cam, cds, &nm, &gd, naf_out); }
+            catch (...) { nm.free(); throw; }
             nm.free();
         } else {
             pc = trellis::pixal3d_proj_cond(dn, S, grid_res, proj_ch, cam, cds, nullptr, nullptr, naf_out);
@@ -1352,13 +1391,20 @@ int trellis_run(const trellis::TrellisParams& cfg) {
     } else {
     printf("[3/6] sparse-structure flow + decode\n");
     {
-        trellis::Model m = trellis::Model::load(M + FP + "ss_flow.gguf", gpu);
-        trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
-        p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
         // The sparse-structure DiT is dense at 16^3, and Pixal3D's SS stage projects a 16^3 grid,
         // so its proj tokens line up one-to-one with the DiT tokens in the same x-major order.
+        // The projection is built before the flow is loaded (proj_ch from GGUF metadata).
+        const std::string ss_path = M + FP + "ss_flow.gguf";
+        const int ss_pch = pix ? gguf_proj_ch(ss_path) : 0;
         trellis::ProjCond pc;
-        if (pix) pc = build_proj(16, 512, 0, p.proj_ch, nullptr);
+        if (pix && ss_pch > 0) pc = build_proj(16, 512, 0, ss_pch, nullptr);
+        trellis::Model m = trellis::Model::load(ss_path, gpu);
+        trellis::DiTParams p; p.in_ch = 8; p.out_ch = 8; p.d_cond = 1024; p.cast_f32 = F32;
+        p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
+        if (pix && p.proj_ch != ss_pch) {
+            printf("      (proj_ch from metadata %d != loaded %d; rebuilding projection)\n", ss_pch, p.proj_ch);
+            pc = build_proj(16, 512, 0, p.proj_ch, nullptr);
+        }
         trellis::DitRunner* run = trellis::make_dense_runner(m, p, 16, Lc);
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=cfg.gss; sp.guidance_rescale=0.7f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=5.0f;
@@ -1412,11 +1458,17 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         const float* ncnd = cs.neg;
         const int lc = cs.lc;
         const int n = (int)cds.size();
+        // Build the projection (and run its NAF peak) BEFORE the flow weights occupy VRAM.
+        const int meta_pch = pix ? gguf_proj_ch(path) : 0;
+        trellis::ProjCond pc;
+        if (pix && meta_pch > 0) pc = build_proj(grid_res, S, naf_out, meta_pch, &cds);
         trellis::Model m = trellis::Model::load(path, gpu);
         trellis::DiTParams p; p.in_ch = 32; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
         p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
-        trellis::ProjCond pc;
-        if (pix) pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
+        if (pix && p.proj_ch != meta_pch) {
+            printf("      (proj_ch from metadata %d != loaded %d; rebuilding projection)\n", meta_pch, p.proj_ch);
+            pc = build_proj(grid_res, S, naf_out, p.proj_ch, &cds);
+        }
         trellis::DitRunner* run = trellis::make_sparse_runner(m, p, cds, lc);
         trellis::FlowFwd fwd = [&](const vector<float>& x, float ts, const trellis::FlowCond& c){ return run->forward(x, ts, c); };
         trellis::SamplerParams sp; sp.steps=(cfg.steps>0?cfg.steps:12); sp.guidance_strength=cfg.gsh; sp.guidance_rescale=0.5f; sp.gi0=0.6f; sp.gi1=1.0f; sp.rescale_t=3.0f;
@@ -1447,7 +1499,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         const bool r512 = refine_R == 512;
         printf("[4/7] shape SLAT flow on the mesh's coords (refine, %s)\n", r512 ? "shape_flow_512" : "shape_flow_1024");
         int hr_res = refine_R;
-        shc = quantize_with_backoff(refine_fine, refine_R, refine_R, cfg.max_tokens, /*pix=*/false, hr_res);
+        shc = quantize_with_backoff(refine_fine, refine_R, refine_R, cfg.max_tokens, /*pix=*/false, hr_res, cfg.max_tokens_set);
         vector<std::array<int,3>>().swap(refine_fine);
         slat_norm = shape_flow(M + FP + (r512 ? "shape_flow_512.gguf" : "shape_flow_1024.gguf"), shc,
                                r512 ? cs512 : cs1024, /*grid_res=*/hr_res / 16, /*S=*/r512 ? 512 : 1024, /*naf_out=*/512);
@@ -1487,7 +1539,7 @@ int trellis_run(const trellis::TrellisParams& cfg) {
         //     (1536->96, 1408->88, ..., 1024->64). See quantize_with_backoff for why the two
         //     families quantize differently.
         int hr_res = hr_target;
-        shc = quantize_with_backoff(hr_coords, 512, hr_target, max_tok, pix, hr_res);
+        shc = quantize_with_backoff(hr_coords, 512, hr_target, max_tok, pix, hr_res, cfg.max_tokens_set);
         // (4) HR shape flow @res(hr_res//16) with cond_1024. The projection grid follows the same
         //     backoff as the token grid — Pixal3D overrides its cond model's grid_resolution to
         //     hr_res//16 for exactly this reason — while the NAF target stays at the stage's 512.
@@ -1617,11 +1669,17 @@ int trellis_run(const trellis::TrellisParams& cfg) {
             const int tnaf = tex_lr ? 256 : 1024;
             vector<float> texlat;
 
+            // Projection (and its NAF peak) first, then the flow weights.
+            const int meta_pch = pix ? gguf_proj_ch(tflow) : 0;
+            trellis::ProjCond pc;
+            if (pix && meta_pch > 0) pc = build_proj(tgrid, tS, tnaf, meta_pch, &tcoords);
             trellis::Model m = trellis::Model::load(tflow, gpu);
             trellis::DiTParams p; p.in_ch = 64; p.out_ch = 32; p.d_cond = 1024; p.cast_f32 = F32;
             p.proj_ch = proj_ch_of(m); p.proj_mode = p.proj_ch > 0;
-            trellis::ProjCond pc;
-            if (pix) pc = build_proj(tgrid, tS, tnaf, p.proj_ch, &tcoords);
+            if (pix && p.proj_ch != meta_pch) {
+                printf("      (proj_ch from metadata %d != loaded %d; rebuilding projection)\n", meta_pch, p.proj_ch);
+                pc = build_proj(tgrid, tS, tnaf, p.proj_ch, &tcoords);
+            }
             trellis::DitRunner* run = trellis::make_sparse_runner(m, p, tcoords, tlc);
             trellis::FlowFwd fwd = [&](const vector<float>& st, float ts, const trellis::FlowCond& c) {
                 vector<float> x64((size_t)64 * tN);

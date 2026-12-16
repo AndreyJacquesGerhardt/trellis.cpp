@@ -145,6 +145,9 @@ static std::vector<float> decode_unet(const Model& m, const std::vector<float>& 
                 }
             }
         }
+        // The stage's neighbour table (27*N int32) is dead once the ConvNeXt blocks are done;
+        // sparse_c2s builds its own. Release it so the two never coexist on the host.
+        std::vector<int32_t>().swap(nbr);
         mem_probe("after ConvNeXt stage");
         const std::vector<uint8_t>* ext = guide_subs ? &(*guide_subs)[si] : nullptr;
         C2SResult r = sparse_c2s(m, std::string("blocks.") + st.s + "." + std::to_string(st.c2si), h, st.C, coords, st.Cout, ext);

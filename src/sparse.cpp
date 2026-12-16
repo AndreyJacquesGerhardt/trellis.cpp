@@ -17,6 +17,21 @@ namespace trellis {
 using T = ggml_tensor;
 void mem_probe(const char* tag);   // shape_decoder.cpp
 
+// Upper bound on voxels per streamed graph (ConvNeXt, encoder convs, C2S subdiv/conv1/conv2).
+// Defaults to 65536; TRELLIS_STREAM_CHUNK=N lowers (or raises) it, e.g. 16384 on 8 GB cards,
+// trading more, smaller graphs for a smaller peak device working set.
+static int64_t stream_voxel_cap() {
+    static const int64_t cap = [] {
+        int64_t v = 65536;
+        if (const char* e = getenv("TRELLIS_STREAM_CHUNK")) {
+            const long long n = atoll(e);
+            if (n > 0) v = (int64_t)n;
+        }
+        return v;
+    }();
+    return cap;
+}
+
 bool g_sparse_cast_f32 = false;   // cast f16 conv weights to f32 (precision check)
 static T* w32(ggml_context* c, T* w) {
     return (g_sparse_cast_f32 && w->type == GGML_TYPE_F16) ? ggml_cast(c, w, GGML_TYPE_F32) : w;
@@ -230,7 +245,7 @@ std::vector<float> sparse_convnext_streamed(const Model& m, const std::string& p
     };
 
     static constexpr int64_t kDefaultConvNextChunkBytes = 256ll * 1024 * 1024;
-    static constexpr int64_t kMaxConvNextStreamVoxels = 65536;
+    const int64_t kMaxConvNextStreamVoxels = stream_voxel_cap();
     int64_t budget = kDefaultConvNextChunkBytes;
     if (const char* e = getenv("TRELLIS_CONVNEXT_CHUNK_MB")) {
         const int64_t mb = atoll(e);
@@ -324,8 +339,8 @@ std::vector<float> gather_cols(const float* full, int C, const std::vector<int32
         std::copy_n(full + (size_t)C * (size_t)globals[li], C, local.data() + (size_t)C * li);
     return local;
 }
-constexpr int64_t kEncStreamVoxels = 65536;
 int64_t enc_chunk(int64_t per_vox_bytes, int64_t N) {
+    const int64_t kEncStreamVoxels = stream_voxel_cap();
     int64_t budget = 256ll * 1024 * 1024;
     if (const char* e = getenv("TRELLIS_ENC_CHUNK_MB")) { const int64_t mb = atoll(e); if (mb > 0) budget = mb * 1024 * 1024; }
     int64_t ch = std::max<int64_t>(1, budget / std::max<int64_t>(1, per_vox_bytes));
@@ -499,7 +514,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
             // whole F32 input tensor on-device defeats C2S streaming for very dense shape
             // decoder stages (e.g. Cin=128,N~4.5M is >2 GiB before any workspace).  Stream
             // independent voxel ranges and stitch the tiny 8-channel logits on the host.
-            static constexpr int64_t kSubdivStreamVoxels = 65536;
+            const int64_t kSubdivStreamVoxels = stream_voxel_cap();
             std::vector<float> out((size_t)8 * N);
             if (N > kSubdivStreamVoxels)
                 fprintf(stderr,
@@ -568,13 +583,9 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
         }
     }
     mstart[N] = (int32_t)gidx.size();
+    std::vector<float>().swap(subdiv);         // the logits are folded into mask_used / gidx
     const int M = (int)nc.size();
     if (M == 0) throw std::runtime_error("c2s: subdivision produced no active voxels in " + prefix);
-    std::vector<int32_t> nnbr = build_neighbor_table(nc);
-    if (getenv("TRELLIS_DBG_MEM"))
-        fprintf(stderr, "      [c2s] %-22s N=%d -> M=%d | host nnbr=%.2f GB feats_in=%.2f GB out=%.2f GB\n",
-                prefix.c_str(), N, M, (double)nnbr.size() * 4 / 1e9,
-                (double)feats_in.size() * 4 / 1e9, (double)Cout * M * 4 / 1e9);
 
     // ---- streamed C2S ---------------------------------------------------------
     // The older implementation chunked conv1/conv2 logically but still built every chunk
@@ -671,7 +682,7 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
     // submconv has 27 gathers/matmuls; the output tensor alone is not a useful estimate of
     // its real Vulkan working set. Keep each streamed conv graph comfortably below the
     // multi-GB allocations seen on 16 GB cards.
-    static constexpr int64_t kMaxC2SStreamVoxels = 65536;
+    const int64_t kMaxC2SStreamVoxels = stream_voxel_cap();
     if (chunk > kMaxC2SStreamVoxels) chunk = kMaxC2SStreamVoxels;
     if (chunk > N) chunk = N;
 
@@ -705,6 +716,18 @@ C2SResult sparse_c2s(const Model& m, const std::string& prefix,
                                               {gi, idx_local.data()} });
         std::copy(hv.begin(), hv.end(), hn.begin() + (size_t)Cout * m0);
     }
+    // conv1 is done: its input table and the pre-subdivision neighbours are dead. Release them
+    // before the post-subdivision neighbour table (27*M int32, ~1 GB at M=10M) is built, so the
+    // two tables never coexist on the host.
+    std::vector<float>().swap(hnorm);
+    std::vector<int32_t>().swap(nbr);
+    std::vector<int32_t>().swap(mstart);
+
+    std::vector<int32_t> nnbr = build_neighbor_table(nc);
+    if (getenv("TRELLIS_DBG_MEM"))
+        fprintf(stderr, "      [c2s] %-22s N=%d -> M=%d | host nnbr=%.2f GB feats_in=%.2f GB out=%.2f GB\n",
+                prefix.c_str(), N, M, (double)nnbr.size() * 4 / 1e9,
+                (double)feats_in.size() * 4 / 1e9, (double)Cout * M * 4 / 1e9);
 
     // conv2 is streamed over POST-subdivision voxels. Neighbours are global on the host, but
     // each chunk compacts just the referenced feature columns and remaps its neighbour table,
